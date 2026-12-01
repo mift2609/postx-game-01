@@ -1,0 +1,254 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Cat Snack Rush — one prompt, one game</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #191419; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
+  #wrap { position: relative; width: min(100vw, 56.25vh); aspect-ratio: 2 / 3; }
+  canvas { width: 100%; height: 100%; display: block; border-radius: 18px; background: #1d2b53; touch-action: none; }
+  #hint { position: absolute; left: 0; right: 0; bottom: 10px; text-align: center; color: #fff8; font-size: 13px; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="480" height="720"></canvas>
+  <div id="hint">&#8592; &#8594; move &nbsp;•&nbsp; catch fish, dodge the rotten ones</div>
+</div>
+<script>
+'use strict';
+// Cat Snack Rush — a tiny original browser game.
+// One prompt built this: a hungry orange cat catches falling fish,
+// dodges rotten fish, 60 seconds on the clock. Arrow keys or tap to move.
+
+const W = 480, H = 720;          // playfield size
+const GROUND_Y = 636;            // where the cat stands
+const GAME_SECONDS = 60;         // round length
+const START_LIVES = 3;
+
+function createGame() {
+  return {
+    status: 'ready',             // ready | playing | over
+    timeLeft: GAME_SECONDS,
+    score: 0,
+    lives: START_LIVES,
+    catX: W / 2,                 // cat centre x
+    catTarget: W / 2,            // where the cat is heading
+    fish: [],                    // {x, y, vy, kind: 'fish'|'rotten'|'gold', rot, spin}
+    spawnIn: 0.4,                // seconds until next spawn
+    caught: 0,
+    missed: 0,
+    elapsed: 0,
+    pops: [],                    // floating score popups {x, y, text, life}
+    overReason: '',              // 'time' | 'lives' — picked when the round ends
+  };
+}
+
+// Small deterministic RNG so a recorded run replays the same way.
+function makeRng(seed) {
+  let s = seed >>> 0 || 1;
+  return function () {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+function spawnFish(state, rng) {
+  const roll = rng();
+  const kind = roll < 0.62 ? 'fish' : roll < 0.88 ? 'rotten' : 'gold';
+  const speed = 150 + state.elapsed * 2.2 + rng() * 70;
+  state.fish.push({
+    x: 30 + rng() * (W - 60),
+    y: -30,
+    vy: speed,
+    kind: kind,
+    rot: rng() * Math.PI * 2,
+    spin: (rng() - 0.5) * 3,
+  });
+  // Spawns get a little faster as the round goes on.
+  state.spawnIn = Math.max(0.28, 0.75 - state.elapsed * 0.006);
+}
+
+function stepGame(state, input, dt, rng) {
+  rng = rng || Math.random;
+  if (state.status === 'over') return state;
+  if (state.status === 'ready' && !input.start) return state;
+  if (state.status === 'ready') state.status = 'playing';
+
+  state.elapsed += dt;
+  state.timeLeft = Math.max(0, GAME_SECONDS - state.elapsed);
+
+  // Move the cat toward its target, capped so it feels snappy, not teleporty.
+  if (input.left) state.catTarget -= 420 * dt;
+  if (input.right) state.catTarget += 420 * dt;
+  if (typeof input.x === 'number') state.catTarget = input.x;
+  state.catTarget = Math.max(44, Math.min(W - 44, state.catTarget));
+  const dx = state.catTarget - state.catX;
+  state.catX += Math.max(-520 * dt, Math.min(520 * dt, dx));
+
+  // Spawn and fall.
+  state.spawnIn -= dt;
+  if (state.spawnIn <= 0) spawnFish(state, rng);
+  for (const f of state.fish) {
+    f.y += f.vy * dt;
+    f.rot += f.spin * dt;
+  }
+
+  // Catch / miss at the cat's mouth line.
+  const keep = [];
+  for (const f of state.fish) {
+    if (f.y >= GROUND_Y - 46 && f.y <= GROUND_Y + 30 && Math.abs(f.x - state.catX) < 52) {
+      if (f.kind === 'fish') { state.score += 10; state.caught += 1; state.pops.push({ x: f.x, y: f.y - 20, text: '+10', life: 0.8 }); }
+      else if (f.kind === 'gold') { state.score += 25; state.caught += 1; state.pops.push({ x: f.x, y: f.y - 20, text: '+25!', life: 0.8 }); }
+      else { state.lives -= 1; state.score = Math.max(0, state.score - 5); state.pops.push({ x: f.x, y: f.y - 20, text: 'YUCK -5', life: 0.9 }); }
+      continue;
+    }
+    if (f.y > H + 30) { if (f.kind === 'fish' || f.kind === 'gold') state.missed += 1; continue; }
+    keep.push(f);
+  }
+  state.fish = keep;
+
+  // Score popups float up and fade.
+  for (const p of state.pops) { p.y -= 46 * dt; p.life -= dt; }
+  state.pops = state.pops.filter((p) => p.life > 0);
+
+  if (state.lives <= 0) { state.status = 'over'; state.overReason = 'lives'; }
+  else if (state.timeLeft <= 0) { state.status = 'over'; state.overReason = 'time'; }
+  return state;
+}
+
+function drawGame(ctx, s) {
+  // Sky.
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#1d2b53'); sky.addColorStop(0.6, '#7e2553'); sky.addColorStop(1, '#ff7d9c');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+  // Moon.
+  ctx.fillStyle = '#fff6d8'; ctx.beginPath(); ctx.arc(396, 96, 42, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffe9a8'; ctx.beginPath(); ctx.arc(382, 88, 10, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(408, 108, 7, 0, Math.PI * 2); ctx.fill();
+  // Clouds.
+  ctx.fillStyle = 'rgba(255,255,255,0.16)';
+  for (const [cx, cy, r] of [[90, 120, 26], [180, 210, 20], [330, 180, 24]]) {
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.arc(cx + r, cy + 6, r * 0.7, 0, Math.PI * 2); ctx.fill();
+  }
+  // Ground.
+  ctx.fillStyle = '#3f9e4d'; ctx.fillRect(0, GROUND_Y + 34, W, H - GROUND_Y - 34);
+  ctx.fillStyle = '#2f7d3c'; ctx.fillRect(0, GROUND_Y + 34, W, 6);
+  // Fish.
+  for (const f of s.fish) {
+    ctx.save(); ctx.translate(f.x, f.y); ctx.rotate(f.rot * 0.15);
+    if (f.kind === 'rotten') {
+      ctx.fillStyle = '#7ec850'; ctx.beginPath(); ctx.ellipse(0, 0, 26, 14, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(24, 0); ctx.lineTo(38, -12); ctx.lineTo(38, 12); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#2b4d1a'; ctx.beginPath(); ctx.arc(12, -4, 4, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#2b4d1a'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(-6, -8); ctx.lineTo(2, 2); ctx.moveTo(2, -8); ctx.lineTo(-6, 2); ctx.stroke();
+    } else {
+      ctx.fillStyle = f.kind === 'gold' ? '#ffd23f' : '#ff9f43';
+      ctx.beginPath(); ctx.ellipse(0, 0, 26, 14, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(24, 0); ctx.lineTo(38, -12); ctx.lineTo(38, 12); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#191419'; ctx.beginPath(); ctx.arc(-12, -4, 4, 0, Math.PI * 2); ctx.fill();
+      if (f.kind === 'gold') { ctx.fillStyle = '#fff'; ctx.font = 'bold 16px sans-serif'; ctx.fillText('★', -6, 6); }
+    }
+    ctx.restore();
+  }
+  // Cat: orange body, ears, tail, face.
+  const cx = s.catX, cy = GROUND_Y;
+  ctx.fillStyle = '#ff8c42';
+  ctx.beginPath(); ctx.ellipse(cx, cy, 52, 34, 0, 0, Math.PI * 2); ctx.fill();           // body
+  ctx.beginPath(); ctx.arc(cx - 38, cy - 26, 26, 0, Math.PI * 2); ctx.fill();             // head
+  ctx.beginPath(); ctx.moveTo(cx - 58, cy - 42); ctx.lineTo(cx - 50, cy - 66); ctx.lineTo(cx - 34, cy - 46); ctx.closePath(); ctx.fill(); // ear L
+  ctx.beginPath(); ctx.moveTo(cx - 30, cy - 46); ctx.lineTo(cx - 22, cy - 68); ctx.lineTo(cx - 12, cy - 44); ctx.closePath(); ctx.fill(); // ear R
+  ctx.strokeStyle = '#ff8c42'; ctx.lineWidth = 12; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(cx + 48, cy + 8); ctx.quadraticCurveTo(cx + 84, cy - 6, cx + 78, cy - 44); ctx.stroke(); // tail
+  ctx.fillStyle = '#191419';
+  ctx.beginPath(); ctx.arc(cx - 46, cy - 30, 4, 0, Math.PI * 2); ctx.fill();              // eye
+  ctx.beginPath(); ctx.arc(cx - 28, cy - 30, 4, 0, Math.PI * 2); ctx.fill();              // eye
+  ctx.fillStyle = '#ff6b9d'; ctx.beginPath(); ctx.arc(cx - 37, cy - 18, 5, 0, Math.PI * 2); ctx.fill(); // nose
+  ctx.strokeStyle = '#191419'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(cx - 62, cy - 22); ctx.lineTo(cx - 84, cy - 26); ctx.moveTo(cx - 62, cy - 16); ctx.lineTo(cx - 84, cy - 12); ctx.stroke(); // whiskers
+  // Floating score popups.
+  ctx.textAlign = 'center'; ctx.font = 'bold 24px sans-serif';
+  for (const p of s.pops) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, p.life / 0.5));
+    ctx.fillStyle = p.text.startsWith('YUCK') ? '#8dff5a' : '#ffd23f';
+    ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+  // HUD.
+  ctx.fillStyle = 'rgba(25,20,25,0.55)'; ctx.fillRect(0, 0, W, 64);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 26px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('SCORE ' + s.score, 16, 42);
+  ctx.textAlign = 'right';
+  ctx.fillText(Math.ceil(s.timeLeft) + 's', W - 16, 42);
+  ctx.textAlign = 'center';
+  ctx.font = '24px sans-serif';
+  ctx.fillText('♥'.repeat(Math.max(0, s.lives)) + '♡'.repeat(Math.max(0, START_LIVES - s.lives)), W / 2, 42);
+  ctx.textAlign = 'left';
+  if (s.status === 'ready') {
+    ctx.fillStyle = 'rgba(25,20,25,0.6)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.font = 'bold 44px sans-serif';
+    ctx.fillText('CAT SNACK RUSH', W / 2, 300);
+    ctx.font = '22px sans-serif';
+    ctx.fillText('Catch the fish. Dodge the rotten ones.', W / 2, 348);
+    ctx.fillText('60 seconds — 3 lives', W / 2, 382);
+    ctx.font = 'bold 26px sans-serif'; ctx.fillStyle = '#ffd23f';
+    ctx.fillText('Press SPACE or tap to start', W / 2, 450);
+  }
+  if (s.status === 'over') {
+    ctx.fillStyle = 'rgba(25,20,25,0.72)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ffd23f'; ctx.textAlign = 'center'; ctx.font = 'bold 48px sans-serif';
+    ctx.fillText(s.overReason === 'lives' ? 'OUT OF LIVES!' : "TIME'S UP!", W / 2, 300);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 34px sans-serif';
+    ctx.fillText('Score: ' + s.score, W / 2, 360);
+    ctx.font = '22px sans-serif';
+    ctx.fillText('Fish caught: ' + s.caught + '   Missed: ' + s.missed, W / 2, 400);
+    ctx.font = 'bold 26px sans-serif'; ctx.fillStyle = '#ffd23f';
+    ctx.fillText('Press R to play again', W / 2, 470);
+  }
+}
+
+// Browser wiring (only runs in a browser, never in Node).
+if (typeof document !== 'undefined') {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const state = createGame();
+  const input = { left: false, right: false, x: null, start: false };
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    stepGame(state, input, dt);
+    drawGame(ctx, state);
+    input.start = false; input.x = null;
+    requestAnimationFrame(frame);
+  }
+  addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft' || e.key === 'a') input.left = true;
+    if (e.key === 'ArrowRight' || e.key === 'd') input.right = true;
+    if (e.key === ' ') { input.start = true; if (state.status === 'over') { Object.assign(state, createGame()); state.status = 'playing'; } e.preventDefault(); }
+    if (e.key === 'r' || e.key === 'R') { if (state.status === 'over') { Object.assign(state, createGame()); state.status = 'playing'; } }
+  });
+  addEventListener('keyup', (e) => {
+    if (e.key === 'ArrowLeft' || e.key === 'a') input.left = false;
+    if (e.key === 'ArrowRight' || e.key === 'd') input.right = false;
+  });
+  canvas.addEventListener('pointerdown', (e) => {
+    const r = canvas.getBoundingClientRect();
+    input.x = (e.clientX - r.left) / r.width * W;
+    if (state.status === 'ready') input.start = true;
+    if (state.status === 'over') { Object.assign(state, createGame()); state.status = 'playing'; }
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.buttons) { const r = canvas.getBoundingClientRect(); input.x = (e.clientX - r.left) / r.width * W; }
+  });
+  requestAnimationFrame(frame);
+}
+
+// Export the pure logic for Node (tests / video rendering) without a DOM.
+if (typeof module !== 'undefined') module.exports = { createGame, stepGame, drawGame, makeRng, W, H, GROUND_Y };
+</script>
+</body>
+</html>
